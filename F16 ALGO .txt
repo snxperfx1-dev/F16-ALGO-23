@@ -3334,7 +3334,7 @@ void CloseOwnPositions(const int dirFilter=0) // dirFilter 0=all, 1=longs, -1=sh
       if(PositionGetInteger(POSITION_MAGIC)!=(long)InpMagic || PositionGetString(POSITION_SYMBOL)!=_Symbol) continue;
       int d=PositionGetInteger(POSITION_TYPE)==POSITION_TYPE_BUY?1:-1;
       if(dirFilter!=0 && d!=dirFilter) continue;
-      if(!trade.PositionClose(tk) && trade.ResultRetcode()==TRADE_RETCODE_MARKET_CLOSED){ gMktClosed=true; return; }
+      if(!trade.PositionClose(tk) && MktClosed()) return;   // market closed/disabled/close-only -> arm back-off, stop the every-tick retry storm
    }
 }
 void DeletePendingOrders()
@@ -3649,6 +3649,7 @@ void TryEnter()
       else { gEntryBlock="opposite pos open"; return; }
    }
    if(CountOwnPositions()>=InpMaxPositions){ gEntryBlock="max positions"; return; }
+   if(gMktClosed){ gEntryBlock="market closed (flip-close rejected)"; return; }   // a flip/opposite close was rejected because the market is shut -> do NOT open a fresh leg now
 
    sym.RefreshRates();
    double ask=sym.Ask(), bid=sym.Bid();
@@ -3708,6 +3709,7 @@ void TryEnter()
       if(dir==1) ok=trade.Buy(lot,_Symbol,ask,slBase,tp,cmt);
       else       ok=trade.Sell(lot,_Symbol,bid,slBase,tp,cmt);
    }
+   if(!ok) MktClosed();   // if the entry was rejected because the market is shut, arm the back-off so the same-tick ManagePositions() does not also hammer the broker
    if(ok){
       gTradesToday++;
       gEntryBlock="ENTERED "+_trig;
@@ -3739,9 +3741,23 @@ void TryEnter()
          if(PositionGetInteger(POSITION_MAGIC)==(long)InpMagic && PositionGetString(POSITION_SYMBOL)==_Symbol){
             double psl=PositionGetDouble(POSITION_SL);
             double _openP=PositionGetDouble(POSITION_PRICE_OPEN);
+            double _risk =MathAbs(_openP-slBase); if(_risk<=0) _risk=(cur_atr>0?cur_atr:10*_Point);
+            double _minD =MinStopDist()+_Point;
             double _tp1net=!naf(ctx_netTarget)?ctx_netTarget:ctx_attractorPx;   // FU/Network target for partial
             //--- recursion-size-aware partial: bank sooner when compressed (move is quick) ---
             if(!naf(_tp1net)){ double pf=PartialFrac(); _tp1net=_openP+(_tp1net-_openP)*pf; }
+            //--- VALIDATE the partial target: it MUST sit on the PROFIT side of entry by a
+            //    meaningful distance (>= broker min stop AND >= 0.20R).  Otherwise an
+            //    attractor that is behind / on top of price makes the 50% partial fire the
+            //    instant the trade opens (the "buy 2.5 close #x at the same timestamp as the
+            //    open" bug).  Fall back to a clean 1R partial; if even that is invalid, store
+            //    NA so the partial is simply disabled for this trade. ---
+            double _need=MathMax(_minD,0.20*_risk);
+            bool   _tp1ok=(!naf(_tp1net)) && (dir==1 ? _tp1net>=_openP+_need : _tp1net<=_openP-_need);
+            if(!_tp1ok){
+               double _fb=_openP+(dir==1? _risk : -_risk);                        // 1R fallback
+               _tp1net=(dir==1 ? (_fb>=_openP+_need?_fb:NA) : (_fb<=_openP-_need?_fb:NA));
+            }
             MgRegister(pt,psl,_tp1net,dir);
             break;
          }
@@ -3801,7 +3817,7 @@ void ManagePositions()
       double mkt   =(dir==1?sym.Bid():sym.Ask());
       int    mi    =MgIndex(tk);
       double initSL=(mi>=0?gMgInitSL[mi]:curSL);
-      double risk  =MathAbs(openP-initSL); if(risk<=0) risk=atr;
+      double risk  =MathAbs(openP-initSL); if(risk<=0 || initSL<=0) risk=atr;   // unregistered/zero SL -> use ATR so BE & trailing still engage
       double rMult =(dir==1?(mkt-openP):(openP-mkt))/risk;
 
       //--- bars this position has been open (gate discretionary exits) ---
