@@ -3194,10 +3194,11 @@ input bool   InpOwnerMustAgree   = true;   // OWNERSHIP-FIRST: a multi-TF entry 
 
 input group "Letra37 EA - Recursive Curve Ownership Engine (F72)"
 input bool   InpUseEntryCycleGate   = true;   // MASTER: only EXECUTE when the entry cycle is active (building-vs-entry gate). Off = legacy paths decide
-input double InpDomTransferComplete = 50.0;   // Dominance-transfer % at which the recursive (reversal) wave OWNS price = transition complete
+input double InpDomTransferComplete = 45.0;   // Dominance-transfer % at which the recursive (reversal) wave OWNS price = transition complete
 input int    InpTermShiftsNormal    = 4;      // Wyckoff terminal shifts to complete the sequence (spring/test/LPS1/LPS2) in normal compression
 input int    InpTermShiftsCompressed= 2;      // Shifts required on a failure-swing (compressed) terminal = faster entry
-input bool   InpUseCurveBudget      = true;   // Require recursion depth to have spent its geometric curve budget before entry
+input int    InpEntryCycleMinConfirms = 1;    // Maturity confirmations needed (of 2: dominance transferred, shifts complete). 1=permissive, 2=strict
+input bool   InpUseCurveBudget      = false;  // Optional: also require recursion depth to have spent its geometric curve budget (stricter)
 input bool   InpReversalOnly        = true;   // Only enter the REVERSAL at the flip zone (fade terminal FOMO); never the approach trend
 input bool   InpUseOwnershipExit    = true;   // Exit on OWNERSHIP LOSS (dominance transfers back / FU merged to parent) instead of Absorption phase-flip
 input bool   InpRetargetHTF         = true;   // First objective = the HTF flip-zone magnet (let winners run), not the mid-zone attractor
@@ -3605,43 +3606,40 @@ bool EntryCycleActive(const int dir, string &why)
    if(!InpUseEntryCycleGate || !InpUseV60Context) return(true);   // gate off / no context -> legacy paths decide
    if(dir==0){ why="no direction"; return(false); }
 
-   //--- (A) LOCATION: terminal side only (at / approaching the HTF flip), never mid-expansion ---
+   //--- (A) LOCATION: terminal side only - at/approaching the HTF flip, a fresh Return, terminal,
+   //    transition-complete, or the engine itself flagging pre-entry/entry. Not mid-expansion. ---
    bool loc = ctx_atFlip || cur_mtfEntryFresh
               || cur_transState=="TERMINAL" || cur_transState=="APPROACHING FLIP"
-              || cur_transState=="ENTRY (Return)";
-   if(!loc){ why="building: not at flip/terminal ("+cur_transState+")"; return(false); }
+              || cur_transState=="ENTRY (Return)" || cur_transState=="TRANSITION COMPLETE"
+              || cur_entryReady=="Entry Active" || cur_entryReady=="Pre-entry";
+   if(!loc){ why="building: not at flip/terminal ("+cur_transState+"/"+cur_entryReady+")"; return(false); }
 
-   //--- (E) DIRECTION: trade the reversal at the zone (fade terminal FOMO); never the approach trend ---
-   if(InpReversalOnly){
-      if(cur_mtfEntryFresh && cur_mtfEntryDir!=0){
-         if(dir!=cur_mtfEntryDir){ why="not reversal dir (Return "+(cur_mtfEntryDir==1?"L":"S")+")"; return(false); }
-      } else if(cur_ownerDir!=0 && dir==cur_ownerDir){
-         why="approach-trend dir (owner "+cur_curveOwner+" "+(cur_ownerDir==1?"bull":"bear")+")"; return(false);
-      }
+   //--- (E) DIRECTION: on a FRESH Return take only the reversal the engine printed (fade terminal FOMO) ---
+   if(InpReversalOnly && cur_mtfEntryFresh && cur_mtfEntryDir!=0 && dir!=cur_mtfEntryDir){
+      why="not reversal dir (Return "+(cur_mtfEntryDir==1?"L":"S")+")"; return(false);
    }
 
-   //--- (B) OWNERSHIP: dominance has transferred to the recursive / entry wave ---
-   double dom = (cur_mtfEntryFresh && cur_mtfEntryDom>0.0)? cur_mtfEntryDom : cur_domTransfer;
-   bool transferred = (dom>=InpDomTransferComplete)
-                      && (cur_transState=="TRANSITION COMPLETE" || cur_transState=="ENTRY (Return)"
-                          || cur_transState=="TERMINAL"          || cur_entryReady=="Entry Active");
-   if(!transferred){ why="building: dom "+IntegerToString((int)dom)+"% < "+IntegerToString((int)InpDomTransferComplete)+"% (not transferred)"; return(false); }
+   //--- MATURITY: need >= InpEntryCycleMinConfirms of {dominance transferred, Wyckoff shifts complete}.
+   //    'Entry Active' from the engine auto-confirms both (it already encodes a completed transfer). ---
+   double dom    = (cur_mtfEntryFresh && cur_mtfEntryDom>0.0)? cur_mtfEntryDom : cur_domTransfer;
+   bool   domOK  = (dom>=InpDomTransferComplete) || cur_entryReady=="Entry Active";
+   int    needSh = (ctx_termExpected>0 ? ctx_termExpected : InpTermShiftsNormal);
+   bool   shOK   = (ctx_termShifts>=needSh) || (ctx_failureSwing && ctx_termShifts>=InpTermShiftsCompressed) || cur_entryReady=="Entry Active";
+   int    confirms = (domOK?1:0) + (shOK?1:0);
+   if(confirms<InpEntryCycleMinConfirms){
+      why="building "+IntegerToString(confirms)+"/"+IntegerToString(InpEntryCycleMinConfirms)+" (dom "+IntegerToString((int)dom)+"% sh "+IntegerToString(ctx_termShifts)+"/"+IntegerToString(needSh)+")";
+      return(false);
+   }
 
-   //--- (C) SHIFTS: Wyckoff terminal completion (4) - or the compressed failure-swing variant (2) ---
-   int  needShifts = (ctx_termExpected>0 ? ctx_termExpected : InpTermShiftsNormal);
-   bool shiftsOK   = (ctx_termShifts>=needShifts)
-                     || (ctx_failureSwing && ctx_termShifts>=InpTermShiftsCompressed);
-   if(!shiftsOK){ why="terminal building "+IntegerToString(ctx_termShifts)+"/"+IntegerToString(needShifts)+" shifts"; return(false); }
-
-   //--- (D) RECURSION budget: enough recursive cycles have formed for the available curve geometry ---
-   if(InpUseCurveBudget && !ctx_failureSwing){
-      if(cur_recDepth < cur_expRecDepth-1){ why="recursion building "+IntegerToString(cur_recDepth)+"/"+IntegerToString(cur_expRecDepth); return(false); }
+   //--- (D) RECURSION budget: optional - only block when clearly under-developed (not a failure-swing) ---
+   if(InpUseCurveBudget && !ctx_failureSwing && cur_expRecDepth>=2 && cur_recDepth<cur_expRecDepth-1){
+      why="recursion building "+IntegerToString(cur_recDepth)+"/"+IntegerToString(cur_expRecDepth); return(false);
    }
 
    //--- never execute in the 0.618-0.786 manipulation band unless it IS the true induction flip ---
    if(InpAvoidManipBand && ctx_inManipBand && !ctx_atTrueInduction){ why="manip band (0.618-0.786)"; return(false); }
 
-   why="ENTRY CYCLE ACTIVE";
+   why="ENTRY CYCLE ACTIVE ("+IntegerToString(confirms)+"/2)";
    return(true);
 }
 
