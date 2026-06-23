@@ -3192,6 +3192,16 @@ input bool   InpRequireTrueInduction = false; // Optional: only enter at the LOW
 input bool   InpBlockCounterBias = true;   // VETO any entry (incl. arrows/DOE) opposing the dominant thesis (narrative+DOE+network+wave+stack)
 input bool   InpOwnerMustAgree   = true;   // OWNERSHIP-FIRST: a multi-TF entry must agree with the curve OWNER's direction (or owner neutral)
 
+input group "Letra37 EA - Recursive Curve Ownership Engine (F72)"
+input bool   InpUseEntryCycleGate   = true;   // MASTER: only EXECUTE when the entry cycle is active (building-vs-entry gate). Off = legacy paths decide
+input double InpDomTransferComplete = 50.0;   // Dominance-transfer % at which the recursive (reversal) wave OWNS price = transition complete
+input int    InpTermShiftsNormal    = 4;      // Wyckoff terminal shifts to complete the sequence (spring/test/LPS1/LPS2) in normal compression
+input int    InpTermShiftsCompressed= 2;      // Shifts required on a failure-swing (compressed) terminal = faster entry
+input bool   InpUseCurveBudget      = true;   // Require recursion depth to have spent its geometric curve budget before entry
+input bool   InpReversalOnly        = true;   // Only enter the REVERSAL at the flip zone (fade terminal FOMO); never the approach trend
+input bool   InpUseOwnershipExit    = true;   // Exit on OWNERSHIP LOSS (dominance transfers back / FU merged to parent) instead of Absorption phase-flip
+input bool   InpRetargetHTF         = true;   // First objective = the HTF flip-zone magnet (let winners run), not the mid-zone attractor
+
 input group "Letra37 EA - v60 Curve-Life Management"
 input bool   InpUseCurveLifeExit= false;   // Exit when v60 curve-life goes DEAD (OFF - life score dips mid-run and cut winners)
 input double InpCurveDeadBelow  = 32.0;    // life <= this => DEAD (close)
@@ -3561,8 +3571,9 @@ double ComputeTP(const int dir,const double entry,const double sl)
    if(InpTPMode==TP_NETWORK){
       // FU pool / Invisible-Network attractor — the magnet price is heading for
       tp = !naf(ctx_netTarget)?ctx_netTarget : !naf(ctx_attractorPx)?ctx_attractorPx : entry+(dir==1? risk*InpTPrr : -risk*InpTPrr);
-      //--- wide low-compression curve runs further -> project to the terminal (far FU flip) ---
-      if(InpCompSizing && InpUseV60Context && cur_compRegime=="Low"){
+      //--- HTF magnet: project the objective to the terminal far FU flip so winners run to the
+      //    higher-timeframe destination (always when InpRetargetHTF, else only on wide low-comp curves) ---
+      if(InpRetargetHTF || (InpCompSizing && InpUseV60Context && cur_compRegime=="Low")){
          double far=(dir==1?ctx_fezHi:ctx_fezLo);
          if(!naf(far) && ((dir==1&&far>tp)||(dir==-1&&far<tp))) tp=far;
       }
@@ -3578,6 +3589,60 @@ double ComputeTP(const int dir,const double entry,const double sl)
    if(dir==1  && tp<entry+minD) tp=entry+minD;
    if(dir==-1 && tp>entry-minD) tp=entry-minD;
    return(NormPrice(tp));
+}
+
+//==================================================================
+// RECURSIVE CURVE OWNERSHIP ENGINE  -  building-vs-entry-cycle gate
+//   The single authoritative question: "is this the first strike (still
+//   building) or has the entry cycle begun?"  It reuses the curve-ownership,
+//   dominance-transfer, compression, recursion and terminal-shift state the
+//   engine already computes.  EXECUTE only when ownership has transferred to
+//   the recursive (reversal) wave at the HTF flip zone.  Returns true=EXECUTE,
+//   false=WAIT (and writes the reason into 'why' for the dashboard/log).
+//==================================================================
+bool EntryCycleActive(const int dir, string &why)
+{
+   if(!InpUseEntryCycleGate || !InpUseV60Context) return(true);   // gate off / no context -> legacy paths decide
+   if(dir==0){ why="no direction"; return(false); }
+
+   //--- (A) LOCATION: terminal side only (at / approaching the HTF flip), never mid-expansion ---
+   bool loc = ctx_atFlip || cur_mtfEntryFresh
+              || cur_transState=="TERMINAL" || cur_transState=="APPROACHING FLIP"
+              || cur_transState=="ENTRY (Return)";
+   if(!loc){ why="building: not at flip/terminal ("+cur_transState+")"; return(false); }
+
+   //--- (E) DIRECTION: trade the reversal at the zone (fade terminal FOMO); never the approach trend ---
+   if(InpReversalOnly){
+      if(cur_mtfEntryFresh && cur_mtfEntryDir!=0){
+         if(dir!=cur_mtfEntryDir){ why="not reversal dir (Return "+(cur_mtfEntryDir==1?"L":"S")+")"; return(false); }
+      } else if(cur_ownerDir!=0 && dir==cur_ownerDir){
+         why="approach-trend dir (owner "+cur_curveOwner+" "+(cur_ownerDir==1?"bull":"bear")+")"; return(false);
+      }
+   }
+
+   //--- (B) OWNERSHIP: dominance has transferred to the recursive / entry wave ---
+   double dom = (cur_mtfEntryFresh && cur_mtfEntryDom>0.0)? cur_mtfEntryDom : cur_domTransfer;
+   bool transferred = (dom>=InpDomTransferComplete)
+                      && (cur_transState=="TRANSITION COMPLETE" || cur_transState=="ENTRY (Return)"
+                          || cur_transState=="TERMINAL"          || cur_entryReady=="Entry Active");
+   if(!transferred){ why="building: dom "+IntegerToString((int)dom)+"% < "+IntegerToString((int)InpDomTransferComplete)+"% (not transferred)"; return(false); }
+
+   //--- (C) SHIFTS: Wyckoff terminal completion (4) - or the compressed failure-swing variant (2) ---
+   int  needShifts = (ctx_termExpected>0 ? ctx_termExpected : InpTermShiftsNormal);
+   bool shiftsOK   = (ctx_termShifts>=needShifts)
+                     || (ctx_failureSwing && ctx_termShifts>=InpTermShiftsCompressed);
+   if(!shiftsOK){ why="terminal building "+IntegerToString(ctx_termShifts)+"/"+IntegerToString(needShifts)+" shifts"; return(false); }
+
+   //--- (D) RECURSION budget: enough recursive cycles have formed for the available curve geometry ---
+   if(InpUseCurveBudget && !ctx_failureSwing){
+      if(cur_recDepth < cur_expRecDepth-1){ why="recursion building "+IntegerToString(cur_recDepth)+"/"+IntegerToString(cur_expRecDepth); return(false); }
+   }
+
+   //--- never execute in the 0.618-0.786 manipulation band unless it IS the true induction flip ---
+   if(InpAvoidManipBand && ctx_inManipBand && !ctx_atTrueInduction){ why="manip band (0.618-0.786)"; return(false); }
+
+   why="ENTRY CYCLE ACTIVE";
+   return(true);
 }
 
 void TryEnter()
@@ -3650,6 +3715,9 @@ void TryEnter()
    }
    if(CountOwnPositions()>=InpMaxPositions){ gEntryBlock="max positions"; return; }
    if(gMktClosed){ gEntryBlock="market closed (flip-close rejected)"; return; }   // a flip/opposite close was rejected because the market is shut -> do NOT open a fresh leg now
+
+   //--- RECURSIVE CURVE OWNERSHIP GATE: only execute when the entry cycle is active (not still building) ---
+   { string _ecWhy; if(!EntryCycleActive(dir,_ecWhy)){ gEntryBlock=_ecWhy; return; } }
 
    sym.RefreshRates();
    double ask=sym.Ask(), bid=sym.Bid();
@@ -3754,9 +3822,15 @@ void TryEnter()
             //    NA so the partial is simply disabled for this trade. ---
             double _need=MathMax(_minD,0.20*_risk);
             bool   _tp1ok=(!naf(_tp1net)) && (dir==1 ? _tp1net>=_openP+_need : _tp1net<=_openP-_need);
+            double _rr1=(InpRetargetHTF?1.5:1.0);                                 // retarget: bank the partial no nearer than 1.5R so the runner is kept
             if(!_tp1ok){
-               double _fb=_openP+(dir==1? _risk : -_risk);                        // 1R fallback
+               double _fb=_openP+(dir==1? _rr1*_risk : -_rr1*_risk);              // 1R (or 1.5R) fallback
                _tp1net=(dir==1 ? (_fb>=_openP+_need?_fb:NA) : (_fb<=_openP-_need?_fb:NA));
+            }
+            else if(InpRetargetHTF){                                             // valid but too close -> push the partial out to 1.5R
+               double _min1=_openP+(dir==1? 1.5*_risk : -1.5*_risk);
+               if(dir==1 && _tp1net<_min1) _tp1net=_min1;
+               if(dir==-1&& _tp1net>_min1) _tp1net=_min1;
             }
             MgRegister(pt,psl,_tp1net,dir);
             break;
@@ -3832,9 +3906,19 @@ void ManagePositions()
       //--- THESIS FLIP: the panel's bias has turned against this open trade -> close it
       //--- (this is what removes a lingering short while the panel now reads "Bullish ...", and vice versa) ---
       if(canSoftExit && InpExitOnThesisFlip && cbHold!=0 && cbHold!=dir){ DbgExit("thesis-flip (bias turned "+(cbHold==1?"BULL":"BEAR")+")",tk,dir,openP,mkt,rMult); if(!trade.PositionClose(tk) && MktClosed()) return; continue; }
+      //--- OWNERSHIP-LOSS exit (recursive model): close when dominance transfers back to the OPPOSING curve,
+      //    or the recursive curve merged back into the parent FU (camp collapse, Principle 9). Replaces the
+      //    Absorption/Retracement phase-flip exit, which doesn't exist in the recursive model. ---
+      if(canSoftExit && InpUseOwnershipExit){
+         bool ownerOpposed=(cur_ownerDir!=0 && cur_ownerDir==-dir && cur_domTransfer>=InpDomTransferComplete);
+         if(ownerOpposed || (ctx_fuMerged && cur_ownerDir==-dir)){
+            DbgExit("ownership lost (owner "+cur_curveOwner+" "+(cur_ownerDir==1?"bull":"bear")+" dom "+DoubleToString(cur_domTransfer,0)+"%"+(ctx_fuMerged?", FU merged->parent":"")+")",tk,dir,openP,mkt,rMult);
+            if(!trade.PositionClose(tk) && MktClosed()) return; continue;
+         }
+      }
       if(canSoftExit && !thesisSupports){
          if(InpExitOnInvalid && cur_invInvalidated){ DbgExit("invalidated (active stop broken)",tk,dir,openP,mkt,rMult); if(!trade.PositionClose(tk) && MktClosed()) return; continue; }
-         if(InpExitOnPhaseFlip && (cur_ie1aPhase=="Absorption"||cur_ie1aPhase=="Retracement")){ DbgExit("phase-flip ("+cur_ie1aPhase+")",tk,dir,openP,mkt,rMult); if(!trade.PositionClose(tk) && MktClosed()) return; continue; }
+         if(!InpUseOwnershipExit && InpExitOnPhaseFlip && (cur_ie1aPhase=="Absorption"||cur_ie1aPhase=="Retracement")){ DbgExit("phase-flip ("+cur_ie1aPhase+")",tk,dir,openP,mkt,rMult); if(!trade.PositionClose(tk) && MktClosed()) return; continue; }
          if(InpExitOnOpposite && ((dir==1&&cur_shortSignal)||(dir==-1&&cur_longSignal))){ DbgExit("opposite signal printed",tk,dir,openP,mkt,rMult); if(!trade.PositionClose(tk) && MktClosed()) return; continue; }
       }
       if(canSoftExit){
